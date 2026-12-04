@@ -19,11 +19,11 @@ from mcp_types import ToolAnnotations
 from pydantic import Field
 
 from chat_api import CHAT_API_URL, POLL_TIMEOUT, ChatApi, ChatApiError, MessageFormat
-from chat_archive import USER_ID_PATTERN, Channel, ChatArchive, ChatMessage
+from chat_archive import USER_ID_PATTERN, ChatArchive, ChatMessage, ChatRoom
 
 logger = logging.getLogger(__name__)
 
-RoomId = Annotated[str, Field(min_length=1, description="Идентификатор канала в Толк.Чатах.")]
+RoomId = Annotated[str, Field(min_length=1, description="Идентификатор комнаты в Толк.Чатах.")]
 Limit = Annotated[int, Field(ge=1, le=100)]
 Offset = Annotated[int, Field(ge=0)]
 UserId = Annotated[str, Field(pattern=USER_ID_PATTERN)]
@@ -63,9 +63,9 @@ class ChatBot:
         read_only = ToolAnnotations(read_only_hint=True)
 
         @server.tool(name="Chats_ListChannels", annotations=read_only)
-        def list_channels() -> list[Channel]:
-            """Показать каналы Толк.Чатов, по которым бот получил события, и их room_id."""
-            return self.archive.list_channels()
+        def list_rooms() -> list[ChatRoom]:
+            """Показать каналы и группы Толк.Чатов, по которым бот получил события, и их room_id."""
+            return self.archive.list_rooms()
 
         @server.tool(name="Chats_FindParticipants", annotations=read_only)
         def find_participants(
@@ -91,7 +91,7 @@ class ChatBot:
         def read_messages(
             room_id: RoomId, query: str | None = None, limit: Limit = 20, offset: Offset = 0
         ) -> list[ChatMessage]:
-            """Читать полученные ботом тексты в канале, начиная с последних. query ищет по тексту."""
+            """Читать полученные ботом тексты в канале или группе, начиная с последних. query ищет по тексту."""
             return self.archive.read_messages(room_id, query, limit, offset)
 
         @server.tool(name="Chats_ReadThread", annotations=read_only)
@@ -108,9 +108,9 @@ class ChatBot:
                 raise ToolError(str(error)) from None
             messages = []
             for event in events:
-                channel = Channel.from_event(event)
-                if channel is not None and channel.room_id == room_id:
-                    message = ChatMessage.from_event(event, channel)
+                room = ChatRoom.from_event(event)
+                if room is not None and room.room_id == room_id:
+                    message = ChatMessage.from_event(event, room)
                     if message is not None:
                         messages.append(message)
             return messages

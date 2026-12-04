@@ -1,4 +1,4 @@
-"""Локальный архив текстов из событий каналов Толк.Чатов."""
+"""Локальный архив текстов из событий каналов и групп Толк.Чатов."""
 
 import re
 import sqlite3
@@ -17,16 +17,16 @@ def optional_text(value: object) -> str | None:
 
 
 @dataclass(frozen=True)
-class Channel:
+class ChatRoom:
     room_id: str
     name: str | None
     last_seen_ms: int
 
     @classmethod
-    def from_event(cls, event: JsonObject) -> Channel | None:
+    def from_event(cls, event: JsonObject) -> ChatRoom | None:
         room = event.get("room")
         timestamp = event.get("timestamp")
-        if not isinstance(room, dict) or room.get("type") != "msg.channel":
+        if not isinstance(room, dict) or room.get("type") not in ("msg.channel", "msg.chat"):
             return None
         room_id = room.get("room_id")
         if not isinstance(room_id, str) or not room_id or type(timestamp) is not int:
@@ -41,7 +41,7 @@ class ChatParticipant:
     last_seen_ms: int
 
     @classmethod
-    def from_event(cls, event: JsonObject, channel: Channel) -> ChatParticipant | None:
+    def from_event(cls, event: JsonObject, room: ChatRoom) -> ChatParticipant | None:
         sender = event.get("sender")
         if not isinstance(sender, dict):
             return None
@@ -51,7 +51,7 @@ class ChatParticipant:
             return None
         if not display_name or not display_name.strip():
             return None
-        return cls(user_id, " ".join(display_name.split()), channel.last_seen_ms)
+        return cls(user_id, " ".join(display_name.split()), room.last_seen_ms)
 
 
 @dataclass(frozen=True)
@@ -65,7 +65,7 @@ class ChatMessage:
     reply_id: str | None
 
     @classmethod
-    def from_event(cls, event: JsonObject, channel: Channel) -> ChatMessage | None:
+    def from_event(cls, event: JsonObject, room: ChatRoom) -> ChatMessage | None:
         text = event.get("body")
         event_id = event.get("event_id")
         if event.get("message_type") != "m.text" or not isinstance(text, str):
@@ -76,8 +76,8 @@ class ChatMessage:
         sender_name = optional_text(sender.get("display_name")) if isinstance(sender, dict) else None
         return cls(
             event_id=event_id,
-            room_id=channel.room_id,
-            timestamp_ms=channel.last_seen_ms,
+            room_id=room.room_id,
+            timestamp_ms=room.last_seen_ms,
             text=text,
             sender_name=sender_name,
             thread_id=optional_text(event.get("thread_id")),
@@ -133,8 +133,8 @@ class ChatArchive:
     @staticmethod
     def save_updates(db: sqlite3.Connection, updates: list[JsonObject]) -> None:
         for event in updates:
-            channel = Channel.from_event(event)
-            if channel is None:
+            room = ChatRoom.from_event(event)
+            if room is None:
                 continue
             db.execute(
                 """
@@ -143,9 +143,9 @@ class ChatArchive:
                     name = excluded.name, last_seen_ms = excluded.last_seen_ms
                 WHERE excluded.last_seen_ms >= channels.last_seen_ms
                 """,
-                (channel.room_id, channel.name, channel.last_seen_ms),
+                (room.room_id, room.name, room.last_seen_ms),
             )
-            participant = ChatParticipant.from_event(event, channel)
+            participant = ChatParticipant.from_event(event, room)
             if participant is not None:
                 db.execute(
                     """
@@ -156,12 +156,12 @@ class ChatArchive:
                     WHERE excluded.last_seen_ms >= channel_participants.last_seen_ms
                     """,
                     (
-                        channel.room_id, participant.user_id, participant.display_name,
+                        room.room_id, participant.user_id, participant.display_name,
                         participant.display_name.casefold().replace("ё", "е"),
                         participant.last_seen_ms,
                     ),
                 )
-            message = ChatMessage.from_event(event, channel)
+            message = ChatMessage.from_event(event, room)
             if message is None:
                 continue
             db.execute(
@@ -176,12 +176,12 @@ class ChatArchive:
                 ),
             )
 
-    def list_channels(self) -> list[Channel]:
+    def list_rooms(self) -> list[ChatRoom]:
         with closing(sqlite3.connect(self.path)) as db:
             rows = db.execute(
                 "SELECT room_id, name, last_seen_ms FROM channels ORDER BY last_seen_ms DESC, room_id"
             )
-            return [Channel(*row) for row in rows]
+            return [ChatRoom(*row) for row in rows]
 
     def find_participants(self, room_id: str, query: str, limit: int) -> list[ChatParticipant]:
         name = " ".join(query.split()).casefold().replace("ё", "е")

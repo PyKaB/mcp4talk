@@ -15,6 +15,7 @@ from main import create_server
 
 TOKEN = "test.bot.token"
 CHANNEL = "!project:host"
+GROUP = "!group:host"
 THREAD = "$discussion"
 SPACE_URL = httpx2.URL("https://company.ktalk.ru")
 ALICE = "@alice:host"
@@ -47,7 +48,7 @@ def event(
 
 
 class ChatArchiveTests(unittest.TestCase):
-    def test_persists_channel_texts_once_and_searches_case_insensitively(self):
+    def test_persists_room_texts_once_and_searches_case_insensitively(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "chat.sqlite3"
             archive = ChatArchive(path)
@@ -59,22 +60,25 @@ class ChatArchiveTests(unittest.TestCase):
                     event("$2", "Ночное обновление", 200),
                     message,
                     event("$3", "Личное сообщение", 300, "!personal:host", "msg.dm"),
-                    event("$4", "Групповой чат", 400, "!group:host", "msg.chat"),
+                    event("$4", "Групповой чат", 400, GROUP, "msg.chat"),
                 ])
                 # Второй процесс должен ждать запись, при этом чтение доступно.
                 with self.assertRaises(sqlite3.OperationalError) as error:
                     with ChatArchive(path).poll_transaction():
                         self.fail("Получена вторая блокировка записи")
                 self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
-                self.assertEqual(archive.list_channels(), [])
+                self.assertEqual(archive.list_rooms(), [])
 
             reopened = ChatArchive(path)
-            self.assertEqual([channel.room_id for channel in reopened.list_channels()], [CHANNEL])
+            self.assertEqual([room.room_id for room in reopened.list_rooms()], [GROUP, CHANNEL])
             self.assertEqual([msg.event_id for msg in reopened.read_messages(CHANNEL, None, 10, 0)], [
                 "$2", "$1",
             ])
             self.assertEqual([msg.event_id for msg in reopened.read_messages(CHANNEL, "релиз", 10, 0)], [
                 "$1",
+            ])
+            self.assertEqual([msg.event_id for msg in reopened.read_messages(GROUP, "ГРУППОВОЙ", 10, 0)], [
+                "$4",
             ])
             self.assertEqual(reopened.read_messages("!personal:host", None, 10, 0), [])
 
@@ -105,35 +109,52 @@ class ChatToolsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_list_and_read_cached_messages_via_mcp(self):
         with self.archive.poll_transaction() as db:
-            self.archive.save_updates(db, [event("$1", "Релиз завтра", 100)])
+            self.archive.save_updates(db, [
+                event("$1", "Релиз завтра", 100),
+                event("$2", "План группы", 200, GROUP, "msg.chat"),
+            ])
 
         tools = {tool.name: tool for tool in await self.client.list_tools()}
         self.assertIn("Users_Get", tools)
         self.assertTrue(tools["Chats_ReadMessages"].annotations.read_only_hint)
         self.assertFalse(tools["Chats_SendMessage"].annotations.read_only_hint)
         self.assertNotIn(TOKEN, str(tools))
-        channels = await self.client.call_tool("Chats_ListChannels", {})
-        self.assertEqual(channels.structured_content["result"][0]["room_id"], CHANNEL)
+        rooms = await self.client.call_tool("Chats_ListChannels", {})
+        self.assertEqual([room["room_id"] for room in rooms.structured_content["result"]], [
+            GROUP, CHANNEL,
+        ])
 
         messages = await self.client.call_tool("Chats_ReadMessages", {
             "room_id": CHANNEL, "query": "РЕЛИЗ",
         })
         self.assertEqual(messages.structured_content["result"][0]["text"], "Релиз завтра")
         self.assertNotIn("alice@example.test", str(messages.structured_content))
+
+        group_messages = await self.client.call_tool("Chats_ReadMessages", {
+            "room_id": GROUP, "query": "план",
+        })
+        self.assertEqual(group_messages.structured_content["result"][0]["text"], "План группы")
+        participants = await self.client.call_tool("Chats_FindParticipants", {
+            "room_id": GROUP, "query": "алиса",
+        })
+        self.assertEqual(participants.structured_content["result"][0]["user_id"], ALICE)
         self.assertEqual(self.requests, [])
 
     async def test_reads_thread_with_documented_request(self):
-        self.responses.append({"messages": [event("$1", "Ответ в обсуждении", 100)]})
-        result = await self.client.call_tool("Chats_ReadThread", {
-            "room_id": CHANNEL, "thread_id": THREAD, "limit": 5, "offset": 4,
-        })
-        request = self.requests[0]
-        self.assertEqual(request.method, "POST")
-        self.assertEqual(request.url.path, f"/_matrix/client/read/api/v1/bot/{TOKEN}/get_messages_in_thread")
-        self.assertEqual(json.loads(request.content), {
-            "room_id": CHANNEL, "thread_id": THREAD, "limit": 5, "offset": 4,
-        })
-        self.assertEqual(result.structured_content["result"][0]["event_id"], "$1")
+        for room_id, room_type in ((CHANNEL, "msg.channel"), (GROUP, "msg.chat")):
+            with self.subTest(room_type=room_type):
+                reply = event("$1", "Ответ в обсуждении", 100, room_id, room_type)
+                self.responses.append({"messages": [reply]})
+                args = {"room_id": room_id, "thread_id": THREAD, "limit": 5, "offset": 4}
+                result = await self.client.call_tool("Chats_ReadThread", args)
+
+                request = self.requests[-1]
+                self.assertEqual(request.method, "POST")
+                self.assertEqual(
+                    request.url.path, f"/_matrix/client/read/api/v1/bot/{TOKEN}/get_messages_in_thread"
+                )
+                self.assertEqual(json.loads(request.content), args)
+                self.assertEqual(result.structured_content["result"][0]["event_id"], "$1")
 
     async def test_sends_plain_text_without_logging_credentials(self):
         self.responses.append({"event_id": "$new"})
@@ -224,7 +245,10 @@ class ChatCollectorTests(unittest.IsolatedAsyncioTestCase):
         async def respond(request: httpx2.Request) -> httpx2.Response:
             requests.append(request)
             if len(requests) == 1:
-                return httpx2.Response(200, json={"updates": [event("$1", "Собрано", 100)]})
+                return httpx2.Response(200, json={"updates": [
+                    event("$1", "Сообщение канала", 100),
+                    event("$2", "Сообщение группы", 200, GROUP, "msg.chat"),
+                ]})
             second_poll.set()
             await asyncio.Future()
 
@@ -239,7 +263,8 @@ class ChatCollectorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(request.method, "GET")
                 self.assertEqual(request.url.path, f"/_matrix/client/write/api/v1/bot/{TOKEN}/get_updates")
                 self.assertEqual(request.url.params["timeout"], str(POLL_TIMEOUT))
-                self.assertEqual(archive.read_messages(CHANNEL, None, 10, 0)[0].text, "Собрано")
+                self.assertEqual(archive.read_messages(CHANNEL, None, 10, 0)[0].text, "Сообщение канала")
+                self.assertEqual(archive.read_messages(GROUP, None, 10, 0)[0].text, "Сообщение группы")
             finally:
                 task.cancel()
                 with self.assertRaises(asyncio.CancelledError):
