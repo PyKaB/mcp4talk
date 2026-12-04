@@ -1,5 +1,6 @@
 """Локальный архив текстов из событий каналов Толк.Чатов."""
 
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -7,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from chat_api import JsonObject
+
+USER_ID_PATTERN = r"^@[^:\s]+:[^\s]+$"
 
 
 def optional_text(value: object) -> str | None:
@@ -29,6 +32,26 @@ class Channel:
         if not isinstance(room_id, str) or not room_id or type(timestamp) is not int:
             return None
         return cls(room_id, optional_text(room.get("name")), timestamp)
+
+
+@dataclass(frozen=True)
+class ChatParticipant:
+    user_id: str
+    display_name: str
+    last_seen_ms: int
+
+    @classmethod
+    def from_event(cls, event: JsonObject, channel: Channel) -> ChatParticipant | None:
+        sender = event.get("sender")
+        if not isinstance(sender, dict):
+            return None
+        user_id = sender.get("user_id")
+        display_name = optional_text(sender.get("display_name"))
+        if not isinstance(user_id, str) or not re.fullmatch(USER_ID_PATTERN, user_id):
+            return None
+        if not display_name or not display_name.strip():
+            return None
+        return cls(user_id, " ".join(display_name.split()), channel.last_seen_ms)
 
 
 @dataclass(frozen=True)
@@ -89,6 +112,14 @@ class ChatArchive:
                 );
                 CREATE INDEX IF NOT EXISTS messages_by_channel
                 ON messages (room_id, timestamp_ms DESC, event_id DESC);
+                CREATE TABLE IF NOT EXISTS channel_participants (
+                    room_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    search_name TEXT NOT NULL,
+                    last_seen_ms INTEGER NOT NULL,
+                    PRIMARY KEY (room_id, user_id)
+                );
                 """
             )
 
@@ -114,6 +145,22 @@ class ChatArchive:
                 """,
                 (channel.room_id, channel.name, channel.last_seen_ms),
             )
+            participant = ChatParticipant.from_event(event, channel)
+            if participant is not None:
+                db.execute(
+                    """
+                    INSERT INTO channel_participants VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT (room_id, user_id) DO UPDATE SET
+                        display_name = excluded.display_name, search_name = excluded.search_name,
+                        last_seen_ms = excluded.last_seen_ms
+                    WHERE excluded.last_seen_ms >= channel_participants.last_seen_ms
+                    """,
+                    (
+                        channel.room_id, participant.user_id, participant.display_name,
+                        participant.display_name.casefold().replace("ё", "е"),
+                        participant.last_seen_ms,
+                    ),
+                )
             message = ChatMessage.from_event(event, channel)
             if message is None:
                 continue
@@ -135,6 +182,20 @@ class ChatArchive:
                 "SELECT room_id, name, last_seen_ms FROM channels ORDER BY last_seen_ms DESC, room_id"
             )
             return [Channel(*row) for row in rows]
+
+    def find_participants(self, room_id: str, query: str, limit: int) -> list[ChatParticipant]:
+        name = " ".join(query.split()).casefold().replace("ё", "е")
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute(
+                """
+                SELECT user_id, display_name, last_seen_ms FROM channel_participants
+                WHERE room_id = ? AND instr(search_name, ?) > 0
+                ORDER BY (search_name = ?) DESC, last_seen_ms DESC, user_id
+                LIMIT ?
+                """,
+                (room_id, name, name, limit),
+            )
+            return [ChatParticipant(*row) for row in rows]
 
     def read_messages(
         self, room_id: str, query: str | None, limit: int, offset: int

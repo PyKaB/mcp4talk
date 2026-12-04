@@ -135,7 +135,7 @@ async def main() -> None:
     base_url, token = read_api_settings()
     async with (
         create_api_client(base_url, token) as client,
-        configured_chat_bot(PROJECT_DIR) as chat_bot,
+        configured_chat_bot(PROJECT_DIR, base_url) as chat_bot,
     ):
         server = create_server(client, chat_bot=chat_bot)
         await server.run_async(transport="stdio", show_banner=False)

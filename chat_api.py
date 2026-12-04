@@ -58,10 +58,13 @@ class ChatApi:
         thread_id: str | None,
         *,
         message_format: MessageFormat = "plain",
+        mentions: list[str] | None = None,
     ) -> str:
-        payload = {"room_id": room_id, "format": message_format, "message": message}
+        payload: JsonObject = {"room_id": room_id, "format": message_format, "message": message}
         if thread_id is not None:
             payload["thread_id"] = thread_id
+        if mentions:
+            payload["mentions"] = mentions
         data = await self._request("POST", "write", "send_message", json=payload)
         event_id = data.get("event_id")
         if not isinstance(event_id, str) or not event_id:

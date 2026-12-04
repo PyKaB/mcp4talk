@@ -16,6 +16,8 @@ from main import create_server
 TOKEN = "test.bot.token"
 CHANNEL = "!project:host"
 THREAD = "$discussion"
+SPACE_URL = httpx2.URL("https://company.ktalk.ru")
+ALICE = "@alice:host"
 
 
 def event(
@@ -24,6 +26,9 @@ def event(
     timestamp: int,
     room_id: str = CHANNEL,
     room_type: str = "msg.channel",
+    *,
+    sender_id: str = ALICE,
+    sender_name: str = "Алиса",
 ) -> dict:
     return {
         "event_id": event_id,
@@ -32,7 +37,11 @@ def event(
         "body": text,
         "timestamp": timestamp,
         "room": {"room_id": room_id, "name": "Проект", "type": room_type},
-        "sender": {"display_name": "Алиса", "email": "alice@example.test"},
+        "sender": {
+            "user_id": sender_id,
+            "display_name": sender_name,
+            "email": "alice@example.test",
+        },
         "thread_id": THREAD,
     }
 
@@ -88,8 +97,8 @@ class ChatToolsTests(unittest.IsolatedAsyncioTestCase):
         chat_http = await self.enterAsyncContext(httpx2.AsyncClient(
             base_url=CHAT_API_URL, transport=httpx2.MockTransport(respond)
         ))
-        talk_http = await self.enterAsyncContext(httpx2.AsyncClient(base_url="https://company.ktalk.ru"))
-        bot = ChatBot(ChatApi(chat_http, TOKEN), archive)
+        talk_http = await self.enterAsyncContext(httpx2.AsyncClient(base_url=SPACE_URL))
+        bot = ChatBot(ChatApi(chat_http, TOKEN), archive, SPACE_URL)
         server = create_server(talk_http, chat_bot=bot)
         self.client = await self.enterAsyncContext(Client(server, timeout=10, init_timeout=10))
         self.archive = archive
@@ -155,6 +164,44 @@ class ChatToolsTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(result.structured_content, {"room_id": CHANNEL, "event_id": "$markdown"})
 
+    async def test_finds_mentions_in_target_room_and_sends_markdown_with_ids(self):
+        with self.archive.poll_transaction() as db:
+            self.archive.save_updates(db, [
+                event("$1", "Вопрос", 100, sender_name="Алёна [команда]"),
+                event("$2", "Ответ", 200, sender_id="@other:host", sender_name="Алёна Петрова"),
+                event("$3", "Привет", 300, "!other:host", sender_id="@outsider:host", sender_name="Алёна"),
+                event("$4", "Привет", 400, sender_name="Старое имя"),
+                event("$5", "Вопрос", 500, sender_name="Алёна [команда]"),
+            ])
+
+        result = await self.client.call_tool("Chats_FindParticipants", {
+            "room_id": CHANNEL, "query": "АЛЕНА",
+        })
+        candidates = result.structured_content["result"]
+        self.assertEqual([candidate["user_id"] for candidate in candidates], [ALICE, "@other:host"])
+        tag = r"[@Алёна \[команда\]](https://company.ktalk.ru/app/messenger/#/user/@alice:host)"
+        self.assertEqual(candidates[0]["markdown_tag"], tag)
+        self.assertEqual(candidates[0]["last_seen_ms"], 500)
+
+        self.responses.append({"event_id": "$mentioned"})
+        message = f"@room\n\n{tag}, срок — *5 декабря*."
+        sent = await self.client.call_tool("Chats_SendMessage", {
+            "room_id": CHANNEL, "format": "markdown", "message": message, "mentions": [ALICE],
+        })
+        self.assertEqual(sent.structured_content["event_id"], "$mentioned")
+        self.assertEqual(json.loads(self.requests[0].content), {
+            "room_id": CHANNEL, "format": "markdown", "message": message, "mentions": [ALICE],
+        })
+
+    async def test_room_tag_is_not_accepted_as_an_individual_mention(self):
+        result = await self.client.call_tool(
+            "Chats_SendMessage",
+            {"room_id": CHANNEL, "message": "@room", "mentions": ["@room"]},
+            raise_on_error=False,
+        )
+        self.assertTrue(result.is_error)
+        self.assertEqual(self.requests, [])
+
     async def test_failed_publication_is_not_retried_and_token_is_not_returned(self):
         self.responses.append(403)
         result = await self.client.call_tool(
@@ -184,7 +231,8 @@ class ChatCollectorTests(unittest.IsolatedAsyncioTestCase):
         async with httpx2.AsyncClient(
             base_url=CHAT_API_URL, transport=httpx2.MockTransport(respond)
         ) as http:
-            task = asyncio.create_task(ChatBot(ChatApi(http, TOKEN), archive).collect_updates())
+            bot = ChatBot(ChatApi(http, TOKEN), archive, SPACE_URL)
+            task = asyncio.create_task(bot.collect_updates())
             try:
                 await asyncio.wait_for(second_poll.wait(), timeout=5)
                 request = requests[0]

@@ -3,12 +3,14 @@
 import asyncio
 import logging
 import os
+import re
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, TypedDict
+from urllib.parse import quote
 
 import httpx2
 from fastmcp import FastMCP
@@ -17,19 +19,28 @@ from mcp_types import ToolAnnotations
 from pydantic import Field
 
 from chat_api import CHAT_API_URL, POLL_TIMEOUT, ChatApi, ChatApiError, MessageFormat
-from chat_archive import Channel, ChatArchive, ChatMessage
+from chat_archive import USER_ID_PATTERN, Channel, ChatArchive, ChatMessage
 
 logger = logging.getLogger(__name__)
 
 RoomId = Annotated[str, Field(min_length=1, description="Идентификатор канала в Толк.Чатах.")]
 Limit = Annotated[int, Field(ge=1, le=100)]
 Offset = Annotated[int, Field(ge=0)]
+UserId = Annotated[str, Field(pattern=USER_ID_PATTERN)]
+
+
+class ChatMention(TypedDict):
+    user_id: str
+    display_name: str
+    last_seen_ms: int
+    markdown_tag: str
 
 
 class ChatBot:
-    def __init__(self, api: ChatApi, archive: ChatArchive):
+    def __init__(self, api: ChatApi, archive: ChatArchive, space_url: httpx2.URL):
         self.api = api
         self.archive = archive
+        self.space_url = str(space_url).rstrip("/")
 
     async def collect_updates(self) -> None:
         while True:
@@ -55,6 +66,26 @@ class ChatBot:
         def list_channels() -> list[Channel]:
             """Показать каналы Толк.Чатов, по которым бот получил события, и их room_id."""
             return self.archive.list_channels()
+
+        @server.tool(name="Chats_FindParticipants", annotations=read_only)
+        def find_participants(
+            room_id: RoomId, query: Annotated[str, Field(min_length=1)], limit: Limit = 10
+        ) -> list[ChatMention]:
+            """Найти по имени авторов событий комнаты и получить GFM-теги для упоминания."""
+            if not query.strip():
+                raise ToolError("Введите имя или часть имени участника.")
+            mentions: list[ChatMention] = []
+            for participant in self.archive.find_participants(room_id, query, limit):
+                label = re.sub(r"([\\\[\]*_\x60~<>!&])", r"\\\1", participant.display_name)
+                user_path = quote(participant.user_id, safe="@:")
+                profile_url = f"{self.space_url}/app/messenger/#/user/{user_path}"
+                mentions.append({
+                    "user_id": participant.user_id,
+                    "display_name": participant.display_name,
+                    "last_seen_ms": participant.last_seen_ms,
+                    "markdown_tag": f"[@{label}]({profile_url})",
+                })
+            return mentions
 
         @server.tool(name="Chats_ReadMessages", annotations=read_only)
         def read_messages(
@@ -97,13 +128,16 @@ class ChatBot:
             message_format: Annotated[
                 MessageFormat, Field(alias="format", description="Формат текста сообщения.")
             ] = "plain",
+            mentions: Annotated[
+                list[UserId] | None, Field(description="Идентификаторы упомянутых пользователей.")
+            ] = None,
         ) -> dict[str, str]:
             """Опубликовать указанный текст в канале или обсуждении по явному запросу пользователя."""
             if not message.strip():
                 raise ToolError("Введите текст сообщения.")
             try:
                 event_id = await self.api.send_message(
-                    room_id, message, thread_id, message_format=message_format
+                    room_id, message, thread_id, message_format=message_format, mentions=mentions
                 )
             except ChatApiError as error:
                 raise ToolError(str(error)) from None
@@ -111,7 +145,9 @@ class ChatBot:
 
 
 @asynccontextmanager
-async def configured_chat_bot(project_dir: Path) -> AsyncIterator[ChatBot | None]:
+async def configured_chat_bot(
+    project_dir: Path, space_url: httpx2.URL
+) -> AsyncIterator[ChatBot | None]:
     token = os.getenv("KTALK_CHAT_BOT_TOKEN", "").strip()
     if not token:
         yield None
@@ -121,7 +157,7 @@ async def configured_chat_bot(project_dir: Path) -> AsyncIterator[ChatBot | None
     archive = ChatArchive(project_dir / ".chat-data" / f"{cache_id}.sqlite3")
     archive.initialize()
     async with httpx2.AsyncClient(base_url=CHAT_API_URL, timeout=30) as client:
-        bot = ChatBot(ChatApi(client, token), archive)
+        bot = ChatBot(ChatApi(client, token), archive, space_url)
         collector = asyncio.create_task(bot.collect_updates())
         try:
             yield bot
