@@ -16,7 +16,7 @@ from fastmcp.exceptions import ToolError
 from mcp_types import ToolAnnotations
 from pydantic import Field
 
-from chat_api import CHAT_API_URL, POLL_TIMEOUT, ChatApi, ChatApiError
+from chat_api import CHAT_API_URL, POLL_TIMEOUT, ChatApi, ChatApiError, MessageFormat
 from chat_archive import Channel, ChatArchive, ChatMessage
 
 logger = logging.getLogger(__name__)
@@ -94,12 +94,17 @@ class ChatBot:
             room_id: RoomId,
             message: Annotated[str, Field(min_length=1, max_length=16384)],
             thread_id: Annotated[str, Field(min_length=1)] | None = None,
+            message_format: Annotated[
+                MessageFormat, Field(alias="format", description="Формат текста сообщения.")
+            ] = "plain",
         ) -> dict[str, str]:
             """Опубликовать указанный текст в канале или обсуждении по явному запросу пользователя."""
             if not message.strip():
                 raise ToolError("Введите текст сообщения.")
             try:
-                event_id = await self.api.send_message(room_id, message, thread_id)
+                event_id = await self.api.send_message(
+                    room_id, message, thread_id, message_format=message_format
+                )
             except ChatApiError as error:
                 raise ToolError(str(error)) from None
             return {"room_id": room_id, "event_id": event_id}

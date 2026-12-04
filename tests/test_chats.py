@@ -141,6 +141,20 @@ class ChatToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("X-Auth-Token", request.headers)
         self.assertEqual(result.structured_content, {"room_id": CHANNEL, "event_id": "$new"})
 
+    async def test_sends_markdown_unchanged_with_requested_format(self):
+        self.responses.append({"event_id": "$markdown"})
+        message = "**Ближайшие планы**\n\n[US-311](https://tracker.yandex.ru/US-311)"
+
+        result = await self.client.call_tool("Chats_SendMessage", {
+            "room_id": CHANNEL, "format": "markdown", "message": message,
+        })
+
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(json.loads(self.requests[0].content), {
+            "room_id": CHANNEL, "format": "markdown", "message": message,
+        })
+        self.assertEqual(result.structured_content, {"room_id": CHANNEL, "event_id": "$markdown"})
+
     async def test_failed_publication_is_not_retried_and_token_is_not_returned(self):
         self.responses.append(403)
         result = await self.client.call_tool(

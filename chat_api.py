@@ -1,7 +1,7 @@
 """Клиент официального Bot API Толк.Чатов."""
 
 import logging
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx2
@@ -11,6 +11,7 @@ POLL_TIMEOUT = 15
 BOT_PATH = "/_matrix/client/{access}/api/v1/bot/"
 
 type JsonObject = dict[str, Any]
+MessageFormat = Literal["plain", "markdown"]
 
 
 class ChatApiError(Exception):
@@ -50,8 +51,15 @@ class ChatApi:
         )
         return self._events(data, "messages")
 
-    async def send_message(self, room_id: str, message: str, thread_id: str | None) -> str:
-        payload = {"room_id": room_id, "format": "plain", "message": message}
+    async def send_message(
+        self,
+        room_id: str,
+        message: str,
+        thread_id: str | None,
+        *,
+        message_format: MessageFormat = "plain",
+    ) -> str:
+        payload = {"room_id": room_id, "format": message_format, "message": message}
         if thread_id is not None:
             payload["thread_id"] = thread_id
         data = await self._request("POST", "write", "send_message", json=payload)
