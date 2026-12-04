@@ -1,0 +1,153 @@
+"""Локальный архив текстов из событий каналов Толк.Чатов."""
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from chat_api import JsonObject
+
+
+def optional_text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+@dataclass(frozen=True)
+class Channel:
+    room_id: str
+    name: str | None
+    last_seen_ms: int
+
+    @classmethod
+    def from_event(cls, event: JsonObject) -> Channel | None:
+        room = event.get("room")
+        timestamp = event.get("timestamp")
+        if not isinstance(room, dict) or room.get("type") != "msg.channel":
+            return None
+        room_id = room.get("room_id")
+        if not isinstance(room_id, str) or not room_id or type(timestamp) is not int:
+            return None
+        return cls(room_id, optional_text(room.get("name")), timestamp)
+
+
+@dataclass(frozen=True)
+class ChatMessage:
+    event_id: str
+    room_id: str
+    timestamp_ms: int
+    text: str
+    sender_name: str | None
+    thread_id: str | None
+    reply_id: str | None
+
+    @classmethod
+    def from_event(cls, event: JsonObject, channel: Channel) -> ChatMessage | None:
+        text = event.get("body")
+        event_id = event.get("event_id")
+        if event.get("message_type") != "m.text" or not isinstance(text, str):
+            return None
+        if not isinstance(event_id, str) or not event_id:
+            return None
+        sender = event.get("sender")
+        sender_name = optional_text(sender.get("display_name")) if isinstance(sender, dict) else None
+        return cls(
+            event_id=event_id,
+            room_id=channel.room_id,
+            timestamp_ms=channel.last_seen_ms,
+            text=text,
+            sender_name=sender_name,
+            thread_id=optional_text(event.get("thread_id")),
+            reply_id=optional_text(event.get("reply_id")),
+        )
+
+
+class ChatArchive:
+    def __init__(self, path: Path):
+        self.path = path
+
+    def initialize(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS channels (
+                    room_id TEXT PRIMARY KEY,
+                    name TEXT,
+                    last_seen_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS messages (
+                    event_id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    timestamp_ms INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    search_text TEXT NOT NULL,
+                    sender_name TEXT,
+                    thread_id TEXT,
+                    reply_id TEXT
+                );
+                CREATE INDEX IF NOT EXISTS messages_by_channel
+                ON messages (room_id, timestamp_ms DESC, event_id DESC);
+                """
+            )
+
+    @contextmanager
+    def poll_transaction(self) -> Iterator[sqlite3.Connection]:
+        # Один процесс читает очередь бота. WAL позволяет другим процессам читать архив.
+        with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    @staticmethod
+    def save_updates(db: sqlite3.Connection, updates: list[JsonObject]) -> None:
+        for event in updates:
+            channel = Channel.from_event(event)
+            if channel is None:
+                continue
+            db.execute(
+                """
+                INSERT INTO channels VALUES (?, ?, ?)
+                ON CONFLICT (room_id) DO UPDATE SET
+                    name = excluded.name, last_seen_ms = excluded.last_seen_ms
+                WHERE excluded.last_seen_ms >= channels.last_seen_ms
+                """,
+                (channel.room_id, channel.name, channel.last_seen_ms),
+            )
+            message = ChatMessage.from_event(event, channel)
+            if message is None:
+                continue
+            db.execute(
+                """
+                INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (event_id) DO NOTHING
+                """,
+                (
+                    message.event_id, message.room_id, message.timestamp_ms,
+                    message.text, message.text.casefold(), message.sender_name,
+                    message.thread_id, message.reply_id,
+                ),
+            )
+
+    def list_channels(self) -> list[Channel]:
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute(
+                "SELECT room_id, name, last_seen_ms FROM channels ORDER BY last_seen_ms DESC, room_id"
+            )
+            return [Channel(*row) for row in rows]
+
+    def read_messages(
+        self, room_id: str, query: str | None, limit: int, offset: int
+    ) -> list[ChatMessage]:
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute(
+                """
+                SELECT event_id, room_id, timestamp_ms, text, sender_name, thread_id, reply_id
+                FROM messages
+                WHERE room_id = ? AND instr(search_text, ?) > 0
+                ORDER BY timestamp_ms DESC, event_id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (room_id, (query or "").casefold(), limit, offset),
+            )
+            return [ChatMessage(*row) for row in rows]
