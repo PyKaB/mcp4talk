@@ -198,17 +198,41 @@ class ChatArchive:
             return [ChatParticipant(*row) for row in rows]
 
     def read_messages(
-        self, room_id: str, query: str | None, limit: int, offset: int
+        self,
+        room_id: str,
+        query: str | None,
+        limit: int,
+        offset: int,
+        *,
+        before_event_id: str | None = None,
     ) -> list[ChatMessage]:
+        params: dict[str, str | int] = {
+            "room_id": room_id,
+            "query": (query or "").casefold(),
+            "limit": limit,
+            "offset": offset,
+        }
+        where = "WHERE room_id = :room_id AND instr(search_text, :query) > 0"
+
         with closing(sqlite3.connect(self.path)) as db:
+            if before_event_id is not None:
+                cursor = db.execute(
+                    "SELECT timestamp_ms FROM messages WHERE room_id = ? AND event_id = ?",
+                    (room_id, before_event_id),
+                ).fetchone()
+                if cursor is None:
+                    raise ValueError("Курсор не найден в архиве этой комнаты.")
+                where += " AND (timestamp_ms, event_id) < (:before_timestamp, :before_event_id)"
+                params.update(before_timestamp=cursor[0], before_event_id=before_event_id)
+
             rows = db.execute(
-                """
+                f"""
                 SELECT event_id, room_id, timestamp_ms, text, sender_name, thread_id, reply_id
                 FROM messages
-                WHERE room_id = ? AND instr(search_text, ?) > 0
+                {where}
                 ORDER BY timestamp_ms DESC, event_id DESC
-                LIMIT ? OFFSET ?
+                LIMIT :limit OFFSET :offset
                 """,
-                (room_id, (query or "").casefold(), limit, offset),
+                params,
             )
             return [ChatMessage(*row) for row in rows]

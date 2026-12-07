@@ -1,21 +1,24 @@
 import asyncio
 import json
+import os
 import sqlite3
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import httpx2
 from fastmcp import Client
 
 from chat_api import CHAT_API_URL, POLL_TIMEOUT, ChatApi
 from chat_archive import ChatArchive
-from chat_tools import ChatBot
+from chat_tools import ChatBot, read_configured_rooms
 from main import create_server
 
 TOKEN = "test.bot.token"
 CHANNEL = "!project:host"
 GROUP = "!group:host"
+QUIET_ROOM = "!quiet:host"
 THREAD = "$discussion"
 SPACE_URL = httpx2.URL("https://company.ktalk.ru")
 ALICE = "@alice:host"
@@ -48,6 +51,13 @@ def event(
 
 
 class ChatArchiveTests(unittest.TestCase):
+    def test_configured_rooms_use_room_ids_and_non_blank_names(self):
+        with patch.dict(os.environ, {"KTALK_CHAT_ROOMS": '{"!quiet:host": " Тихая комната "}'}):
+            self.assertEqual(read_configured_rooms(), {QUIET_ROOM: "Тихая комната"})
+        with patch.dict(os.environ, {"KTALK_CHAT_ROOMS": '{"Название": ""}'}):
+            with self.assertRaises(SystemExit):
+                read_configured_rooms()
+
     def test_persists_room_texts_once_and_searches_case_insensitively(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "chat.sqlite3"
@@ -102,7 +112,12 @@ class ChatToolsTests(unittest.IsolatedAsyncioTestCase):
             base_url=CHAT_API_URL, transport=httpx2.MockTransport(respond)
         ))
         talk_http = await self.enterAsyncContext(httpx2.AsyncClient(base_url=SPACE_URL))
-        bot = ChatBot(ChatApi(chat_http, TOKEN), archive, SPACE_URL)
+        bot = ChatBot(
+            ChatApi(chat_http, TOKEN),
+            archive,
+            SPACE_URL,
+            configured_rooms={CHANNEL: "Старое название", QUIET_ROOM: "Тихая комната"},
+        )
         server = create_server(talk_http, chat_bot=bot)
         self.client = await self.enterAsyncContext(Client(server, timeout=10, init_timeout=10))
         self.archive = archive
@@ -120,8 +135,10 @@ class ChatToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(tools["Chats_SendMessage"].annotations.read_only_hint)
         self.assertNotIn(TOKEN, str(tools))
         rooms = await self.client.call_tool("Chats_ListChannels", {})
-        self.assertEqual([room["room_id"] for room in rooms.structured_content["result"]], [
-            GROUP, CHANNEL,
+        self.assertEqual(rooms.structured_content["result"], [
+            {"room_id": GROUP, "name": "Проект", "last_seen_ms": 200},
+            {"room_id": CHANNEL, "name": "Проект", "last_seen_ms": 100},
+            {"room_id": QUIET_ROOM, "name": "Тихая комната", "last_seen_ms": None},
         ])
 
         messages = await self.client.call_tool("Chats_ReadMessages", {
@@ -140,6 +157,34 @@ class ChatToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(participants.structured_content["result"][0]["user_id"], ALICE)
         self.assertEqual(self.requests, [])
 
+    async def test_cursor_walks_room_history_when_new_messages_arrive(self):
+        with self.archive.poll_transaction() as db:
+            self.archive.save_updates(db, [
+                event("$1", "План", 100),
+                event("$2", "План", 200),
+                event("$3", "План", 200),
+                event("$4", "План", 300),
+                event("$other", "План", 300, GROUP, "msg.chat"),
+            ])
+
+        args = {"room_id": CHANNEL, "limit": 2, "query": "план"}
+        first = await self.client.call_tool("Chats_ReadMessages", args)
+        self.assertEqual([msg["event_id"] for msg in first.structured_content["result"]], ["$4", "$3"])
+
+        with self.archive.poll_transaction() as db:
+            self.archive.save_updates(db, [event("$5", "Новый план", 400)])
+
+        second = await self.client.call_tool("Chats_ReadMessages", {**args, "before_event_id": "$3"})
+        self.assertEqual([msg["event_id"] for msg in second.structured_content["result"]], ["$2", "$1"])
+        end = await self.client.call_tool("Chats_ReadMessages", {**args, "before_event_id": "$1"})
+        self.assertEqual(end.structured_content["result"], [])
+
+        invalid = await self.client.call_tool(
+            "Chats_ReadMessages", {**args, "before_event_id": "$other"}, raise_on_error=False
+        )
+        self.assertTrue(invalid.is_error)
+        self.assertEqual(self.requests, [])
+
     async def test_reads_thread_with_documented_request(self):
         for room_id, room_type in ((CHANNEL, "msg.channel"), (GROUP, "msg.chat")):
             with self.subTest(room_type=room_type):
@@ -155,6 +200,24 @@ class ChatToolsTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(json.loads(request.content), args)
                 self.assertEqual(result.structured_content["result"][0]["event_id"], "$1")
+
+    async def test_includes_thread_root_on_request(self):
+        payload = {
+            "root": event("$root", "Корневое сообщение", 100, GROUP, "msg.chat"),
+            "messages": [event("$reply", "Ответ", 200, GROUP, "msg.chat")],
+        }
+        self.responses.extend([payload, payload])
+        args = {"room_id": GROUP, "thread_id": "$root"}
+        with_root = await self.client.call_tool("Chats_ReadThread", {**args, "include_root": True})
+        self.assertEqual(
+            [msg["event_id"] for msg in with_root.structured_content["result"]], ["$root", "$reply"]
+        )
+        replies = await self.client.call_tool("Chats_ReadThread", args)
+        self.assertEqual([msg["event_id"] for msg in replies.structured_content["result"]], ["$reply"])
+        self.assertEqual(
+            json.loads(self.requests[0].content),
+            {"room_id": GROUP, "thread_id": "$root", "limit": 20, "offset": 0},
+        )
 
     async def test_sends_plain_text_without_logging_credentials(self):
         self.responses.append({"event_id": "$new"})
@@ -263,6 +326,7 @@ class ChatCollectorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(request.method, "GET")
                 self.assertEqual(request.url.path, f"/_matrix/client/write/api/v1/bot/{TOKEN}/get_updates")
                 self.assertEqual(request.url.params["timeout"], str(POLL_TIMEOUT))
+                self.assertEqual(request.url.params["include_bot_messages"], "true")
                 self.assertEqual(archive.read_messages(CHANNEL, None, 10, 0)[0].text, "Сообщение канала")
                 self.assertEqual(archive.read_messages(GROUP, None, 10, 0)[0].text, "Сообщение группы")
             finally:

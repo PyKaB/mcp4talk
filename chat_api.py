@@ -37,11 +37,16 @@ class ChatApi:
         logging.getLogger("httpx2").addFilter(bot_url_filter)
 
     async def get_updates(self) -> list[JsonObject]:
-        data = await self._request("GET", "write", "get_updates", params={"timeout": POLL_TIMEOUT})
+        data = await self._request(
+            "GET",
+            "write",
+            "get_updates",
+            params={"timeout": POLL_TIMEOUT, "include_bot_messages": True},
+        )
         return self._events(data, "updates")
 
     async def get_thread_messages(
-        self, room_id: str, thread_id: str, limit: int, offset: int
+        self, room_id: str, thread_id: str, limit: int, offset: int, *, include_root: bool = False
     ) -> list[JsonObject]:
         data = await self._request(
             "POST",
@@ -49,7 +54,11 @@ class ChatApi:
             "get_messages_in_thread",
             json={"room_id": room_id, "thread_id": thread_id, "limit": limit, "offset": offset},
         )
-        return self._events(data, "messages")
+        messages = self._events(data, "messages")
+        root = data.get("root")
+        if include_root and isinstance(root, dict):
+            return [root, *messages]
+        return messages
 
     async def send_message(
         self,

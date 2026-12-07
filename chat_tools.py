@@ -16,7 +16,7 @@ import httpx2
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from mcp_types import ToolAnnotations
-from pydantic import Field
+from pydantic import Field, StringConstraints, TypeAdapter, ValidationError
 
 from chat_api import CHAT_API_URL, POLL_TIMEOUT, ChatApi, ChatApiError, MessageFormat
 from chat_archive import USER_ID_PATTERN, ChatArchive, ChatMessage, ChatRoom
@@ -27,6 +27,15 @@ RoomId = Annotated[str, Field(min_length=1, description="Идентификат�
 Limit = Annotated[int, Field(ge=1, le=100)]
 Offset = Annotated[int, Field(ge=0)]
 UserId = Annotated[str, Field(pattern=USER_ID_PATTERN)]
+ConfiguredRoomId = Annotated[str, Field(pattern=r"^![^:\s]+:[^\s]+$")]
+RoomName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+CONFIGURED_ROOMS = TypeAdapter(dict[ConfiguredRoomId, RoomName])
+
+
+class ChatRoomInfo(TypedDict):
+    room_id: str
+    name: str | None
+    last_seen_ms: int | None
 
 
 class ChatMention(TypedDict):
@@ -37,10 +46,18 @@ class ChatMention(TypedDict):
 
 
 class ChatBot:
-    def __init__(self, api: ChatApi, archive: ChatArchive, space_url: httpx2.URL):
+    def __init__(
+        self,
+        api: ChatApi,
+        archive: ChatArchive,
+        space_url: httpx2.URL,
+        *,
+        configured_rooms: dict[str, str] | None = None,
+    ):
         self.api = api
         self.archive = archive
         self.space_url = str(space_url).rstrip("/")
+        self.configured_rooms = dict(configured_rooms or {})
 
     async def collect_updates(self) -> None:
         while True:
@@ -63,9 +80,23 @@ class ChatBot:
         read_only = ToolAnnotations(read_only_hint=True)
 
         @server.tool(name="Chats_ListChannels", annotations=read_only)
-        def list_rooms() -> list[ChatRoom]:
-            """Показать каналы и группы Толк.Чатов, по которым бот получил события, и их room_id."""
-            return self.archive.list_rooms()
+        def list_rooms() -> list[ChatRoomInfo]:
+            """Показать комнаты из архива и конфигурации. Это локальный список, данные о членстве не проверяются."""
+            rooms: list[ChatRoomInfo] = [
+                {
+                    "room_id": room.room_id,
+                    "name": room.name or self.configured_rooms.get(room.room_id),
+                    "last_seen_ms": room.last_seen_ms,
+                }
+                for room in self.archive.list_rooms()
+            ]
+            observed = {room["room_id"] for room in rooms}
+            rooms.extend(
+                {"room_id": room_id, "name": name, "last_seen_ms": None}
+                for room_id, name in self.configured_rooms.items()
+                if room_id not in observed
+            )
+            return rooms
 
         @server.tool(name="Chats_FindParticipants", annotations=read_only)
         def find_participants(
@@ -89,10 +120,23 @@ class ChatBot:
 
         @server.tool(name="Chats_ReadMessages", annotations=read_only)
         def read_messages(
-            room_id: RoomId, query: str | None = None, limit: Limit = 20, offset: Offset = 0
+            room_id: RoomId,
+            query: str | None = None,
+            limit: Limit = 20,
+            offset: Offset = 0,
+            before_event_id: Annotated[
+                str, Field(min_length=1, description="event_id последнего сообщения предыдущей страницы.")
+            ] | None = None,
         ) -> list[ChatMessage]:
-            """Читать полученные ботом тексты в канале или группе, начиная с последних. query ищет по тексту."""
-            return self.archive.read_messages(room_id, query, limit, offset)
+            """Читать локальный архив текстов комнаты от новых к старым. Для обхода передавай before_event_id."""
+            if offset and before_event_id is not None:
+                raise ToolError("Для пагинации укажите либо before_event_id, либо offset.")
+            try:
+                return self.archive.read_messages(
+                    room_id, query, limit, offset, before_event_id=before_event_id
+                )
+            except ValueError as error:
+                raise ToolError(str(error)) from None
 
         @server.tool(name="Chats_ReadThread", annotations=read_only)
         async def read_thread(
@@ -100,10 +144,13 @@ class ChatBot:
             thread_id: Annotated[str, Field(min_length=1)],
             limit: Limit = 20,
             offset: Offset = 0,
+            include_root: bool = False,
         ) -> list[ChatMessage]:
-            """Прочитать тексты обсуждения из API Толк.Чатов по room_id и thread_id."""
+            """Прочитать страницу ответов обсуждения. include_root добавляет корневое сообщение."""
             try:
-                events = await self.api.get_thread_messages(room_id, thread_id, limit, offset)
+                events = await self.api.get_thread_messages(
+                    room_id, thread_id, limit, offset, include_root=include_root
+                )
             except ChatApiError as error:
                 raise ToolError(str(error)) from None
             messages = []
@@ -144,6 +191,18 @@ class ChatBot:
             return {"room_id": room_id, "event_id": event_id}
 
 
+def read_configured_rooms() -> dict[str, str]:
+    raw_rooms = os.getenv("KTALK_CHAT_ROOMS", "").strip()
+    if not raw_rooms:
+        return {}
+    try:
+        return CONFIGURED_ROOMS.validate_json(raw_rooms)
+    except ValidationError:
+        raise SystemExit(
+            'В KTALK_CHAT_ROOMS укажите JSON-объект вида {"!room:host": "Название комнаты"}.'
+        ) from None
+
+
 @asynccontextmanager
 async def configured_chat_bot(
     project_dir: Path, space_url: httpx2.URL
@@ -153,11 +212,12 @@ async def configured_chat_bot(
         yield None
         return
 
+    rooms = read_configured_rooms()
     cache_id = sha256(token.encode()).hexdigest()[:16]
     archive = ChatArchive(project_dir / ".chat-data" / f"{cache_id}.sqlite3")
     archive.initialize()
     async with httpx2.AsyncClient(base_url=CHAT_API_URL, timeout=30) as client:
-        bot = ChatBot(ChatApi(client, token), archive, space_url)
+        bot = ChatBot(ChatApi(client, token), archive, space_url, configured_rooms=rooms)
         collector = asyncio.create_task(bot.collect_updates())
         try:
             yield bot
