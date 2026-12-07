@@ -3,7 +3,9 @@
 import asyncio
 import json
 import os
+from copy import deepcopy
 from pathlib import Path
+from typing import Any
 
 import httpx2
 from dotenv import load_dotenv
@@ -24,6 +26,41 @@ from file_tools import register_file_tools
 PROJECT_DIR = Path(__file__).resolve().parent
 OPENAPI_PATH = PROJECT_DIR / "talk.public.api-api.json"
 
+CALENDAR_NULLABLE_RESPONSE_FIELDS = {
+    "SkbKontur.Talk.Web.Entities.Calendar.EmailCalendarItem": (
+        "subject",
+        "description",
+        "location",
+        "locationAttendee",
+        "organizer",
+        "stream",
+        "room",
+        "onlineMeetingUrl",
+        "externalMeeting",
+        "recurrence",
+    ),
+    "SkbKontur.Talk.Web.Entities.Calendar.EmailCalendarItemAttendee": ("user",),
+    "SkbKontur.Talk.Web.Entities.Rooms.TalkRoom": (
+        "participantsAbilities",
+        "sipSettings",
+        "roomStream",
+        "autoStartStreamingRecognition",
+    ),
+    "SkbKontur.Talk.Users.Api.Models.TalkAvatarInfo": ("face",),
+}
+
+
+def allow_calendar_response_nulls(schema: dict[str, Any]) -> dict[str, Any]:
+    """Разрешает null в полях календаря, которые API возвращает пустыми."""
+    output_schema = deepcopy(schema)
+    definitions = output_schema.get("$defs", {})
+    for model, fields in CALENDAR_NULLABLE_RESPONSE_FIELDS.items():
+        properties = definitions.get(model, {}).get("properties", {})
+        for field in fields:
+            if field in properties:
+                properties[field] = {"anyOf": [properties[field], {"type": "null"}]}
+    return output_schema
+
 
 def annotate_tool(
     route: HTTPRoute,
@@ -32,6 +69,8 @@ def annotate_tool(
     if isinstance(component, OpenAPITool):
         component.title = route.summary
         component.annotations = ToolAnnotations(read_only_hint=route.method == "GET")
+        if route.operation_id == "EmailCalendar_GetAll" and component.output_schema is not None:
+            component.output_schema = allow_calendar_response_nulls(component.output_schema)
 
 
 def create_server(

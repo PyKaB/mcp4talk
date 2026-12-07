@@ -79,6 +79,78 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.headers["Content-Type"], "application/json")
         self.assertEqual(json.loads(request.content), users)
 
+    async def test_calendar_preserves_null_fields_in_structured_output(self):
+        response = {
+            "items": [
+                {
+                    "timezone": "GMT+3",
+                    "start": "2026-12-07T07:00:00Z",
+                    "end": "2026-12-07T08:00:00Z",
+                    "subject": None,
+                    "description": None,
+                    "location": None,
+                    "locationAttendee": None,
+                    "organizer": {"user": {"avatarInfo": {"face": None}}},
+                    "requiredAttendees": [{"user": None, "mailbox": "guest@example.test"}],
+                    "stream": None,
+                    "room": None,
+                    "onlineMeetingUrl": None,
+                    "externalMeeting": None,
+                    "recurrence": None,
+                },
+                {
+                    "timezone": "GMT+3",
+                    "subject": "Test meeting",
+                    "organizer": None,
+                    "room": {
+                        "conferenceId": "test-conference",
+                        "roomName": "test-room",
+                        "stageConferenceId": "test-stage",
+                        "participantsAbilities": None,
+                        "sipSettings": None,
+                        "roomStream": None,
+                        "autoStartStreamingRecognition": None,
+                    },
+                },
+            ],
+        }
+        self.responses.append(httpx2.Response(200, json=response))
+
+        result = await self.client.call_tool("EmailCalendar_GetAll", {
+            "email": "calendar@example.test",
+            "start": "2026-12-07T00:00:00Z",
+            "end": "2026-12-08T00:00:00Z",
+        })
+
+        self.assertEqual(result.structured_content, response)
+        self.assertEqual(self.requests[0].method, "GET")
+
+    async def test_calendar_rejects_wrong_non_null_types_and_missing_required_fields(self):
+        for item in ({"timezone": "GMT+3", "subject": 17}, {"subject": "Test meeting"}):
+            with self.subTest(item=item):
+                self.responses.append(httpx2.Response(200, json={"items": [item]}))
+                with self.assertRaisesRegex(
+                    RuntimeError, "Invalid structured content returned by tool EmailCalendar_GetAll"
+                ):
+                    await self.client.call_tool("EmailCalendar_GetAll", {
+                        "email": "calendar@example.test",
+                        "start": "2026-12-07T00:00:00Z",
+                        "take": 1,
+                    })
+
+    async def test_calendar_nullability_does_not_change_room_output(self):
+        self.responses.append(httpx2.Response(200, json={
+            "conferenceId": "test-conference",
+            "roomName": "test-room",
+            "stageConferenceId": "test-stage",
+            "participantsAbilities": None,
+        }))
+
+        with self.assertRaisesRegex(
+            RuntimeError, "Invalid structured content returned by tool Rooms_Get"
+        ):
+            await self.client.call_tool("Rooms_Get", {"roomName": "test-room"})
+
     async def test_generated_errors_are_reported_to_the_client(self):
         invalid = await self.client.call_tool(
             "Rooms_Get", {"unknown": "room"}, raise_on_error=False
